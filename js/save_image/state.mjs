@@ -21,11 +21,24 @@ export const DEFAULT_STATE = {
   hideBarWhenFolded: false, // JS-only: also tuck the toolbar away when folded
 };
 
+// There was ONE name input, called `name`, whose token was %input%. There are
+// three now, so the token is numbered. Rewritten on READ, so a workflow saved
+// before the change previews and saves exactly as it did - Python only knows
+// %input1%..%input3%. Read-only on purpose: writing node.properties on the
+// load path would open an untouched workflow flagged "modified" (Vue Compat
+// #18). The new spelling reaches the file the first time the user edits
+// anything. A numbered token does not match, so this is idempotent.
+export function migratePattern(p) {
+  return typeof p === "string" ? p.replace(/%input%/g, "%input1%") : p;
+}
+
 export function readState(node) {
   const v = node.properties?.[STATE_PROP];
   if (typeof v === "string" && v) {
     try {
-      return { ...DEFAULT_STATE, ...JSON.parse(v) };
+      const st = { ...DEFAULT_STATE, ...JSON.parse(v) };
+      st.pattern = migratePattern(st.pattern);
+      return st;
     } catch {
       /* fall through to defaults */
     }
@@ -86,7 +99,7 @@ export function expandNativeTokens(s) {
     .replace(/%second%/g, p(d.getSeconds(), 2));
 }
 
-// Mirror of the Python cleanup for a wired `name` value: strip a known media
+// Mirror of nodes/node_save_image.py::_clean_wired_name - strip a known media
 // extension ("cat.png" -> "cat") and neutralize path separators.
 export function cleanInputName(v) {
   if (v == null) return "";

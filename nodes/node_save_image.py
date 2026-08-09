@@ -5,8 +5,8 @@ The node face (folder + filename pattern + live preview + format) and the
 right-click settings panel live in js/save_image/. State arrives via the
 hidden SaveImageState input, injected by the frontend at graphToPrompt time
 (Pattern #9). %NodeName.widget% tokens (e.g. %Seed Pixaroma.seed%) are
-resolved FRONTEND-side before injection; %date:FMT%, %input%, %width%,
-%height%, %batch_num% and %counter% are resolved here.
+resolved FRONTEND-side before injection; %date:FMT%, %input1%..%input3%,
+%width%, %height%, %batch_num% and %counter% are resolved here.
 """
 
 import json
@@ -51,11 +51,34 @@ DEFAULT_STATE = {
     "hideBarWhenFolded": False, # JS-only (also hide the toolbar when folded)
 }
 
-# Extensions stripped off a wired `name` value so "cat.png" doesn't become
+# Extensions stripped off a wired name value so "cat.png" doesn't become
 # "cat.png_00001.png". Only known media extensions - "model_v1.2" keeps its dot.
 _MEDIA_EXT_RE = re.compile(
     r"\.(png|jpe?g|webp|gif|bmp|tiff?|avif|mp4|mov|webm|mkv|m4v)$", re.IGNORECASE
 )
+
+# The tokens fed by the three wired name inputs. Substituted in ONE pass so a
+# value that itself contains "%input2%" lands literally instead of being
+# expanded by the next replace - a wired value is other people's data, not
+# more pattern. The digits are listed, not \d, so a typo like %input9% stays
+# visible in the filename instead of quietly resolving to nothing.
+_WIRED_TOKEN_RE = re.compile(r"%input([123])%")
+
+
+def _clean_wired_name(v):
+    """A wired name_1 / name_2 / name_3 value as ONE path segment.
+
+    The token itself is free to be a folder - "%input1%/image_%counter%" saves
+    into a folder named by the wired value, which is what most people wire it
+    for. What is neutralized is a separator INSIDE the value: it would nest
+    folders the pattern never asked for, and the depth would change with every
+    image. The PATTERN decides where the folders go; the value fills ONE of
+    them.
+    """
+    s = v if isinstance(v, str) else str(v)
+    s = _MEDIA_EXT_RE.sub("", s.strip())
+    return s.replace("\\", "_").replace("/", "_")
+
 
 _PREVIEW_MAX = 16  # frames shown in the node preview (all files still save)
 
@@ -203,8 +226,9 @@ class PixaromaSaveImage:
         "Save Image Pixaroma - save images to any folder on your computer, not just ComfyUI's output folder. "
         "Type or paste a path, or click Browse to pick a folder with the normal Windows dialog; leave the field "
         "empty to use the output folder. The filename field supports tokens and shows a live 'Will save as' "
-        "preview of the exact file that will be written. Tokens: %input% (the wired name input, e.g. the filename "
-        "from Load Image Pixaroma), %date:yyyy-MM-dd% (and any date/time format), %counter% (auto-incrementing, "
+        "preview of the exact file that will be written. Tokens: %input1%, %input2% and %input3% (the three wired name "
+        "inputs, e.g. the filename from Load Image Pixaroma; each can be a name, part of one, or a folder), "
+        "%date:yyyy-MM-dd% (and any date/time format), %counter% (auto-incrementing, "
         "never overwrites), %width%, %height%, %batch_num%, plus node references like %Seed Pixaroma.seed%. "
         "Use / in the name to create subfolders. Format is PNG (lossless, embeds the workflow so the file can be "
         "dragged back into ComfyUI) or JPG (smaller, quality setting in the right-click panel; ComfyUI cannot "
@@ -231,7 +255,9 @@ class PixaromaSaveImage:
                 "images": ("IMAGE", {"tooltip": "Image (or batch) to save. Every frame in a batch is written, with the counter increasing per file."}),
             },
             "optional": {
-                "name": ("STRING", {"forceInput": True, "tooltip": "Optional text used by the %input% token in the filename, e.g. wire the filename output of Load Image Pixaroma here to keep the original name."}),
+                "name_1": ("STRING", {"forceInput": True, "tooltip": "Optional text used by the %input1% token, e.g. wire the filename output of Load Image Pixaroma here to keep the original name. Use it as the name, as part of one, or as a folder by typing / after the token."}),
+                "name_2": ("STRING", {"forceInput": True, "tooltip": "Optional second text, used by the %input2% token, e.g. a label from another node. Combine them freely: %input1%_%input2% names one file, %input1%/%input2%/image nests two folders."}),
+                "name_3": ("STRING", {"forceInput": True, "tooltip": "Optional third text, used by the %input3% token. Same rules as the other two: name, part of a name, or a folder."}),
             },
             "hidden": {
                 "SaveImageState": "STRING",
@@ -254,8 +280,8 @@ class PixaromaSaveImage:
         # on day one. Same choice as Preview Image Pixaroma.
         return float("nan")
 
-    def save(self, images, name=None, SaveImageState="", prompt=None, extra_pnginfo=None,
-             unique_id=None):
+    def save(self, images, name_1=None, name_2=None, name_3=None, SaveImageState="",
+             prompt=None, extra_pnginfo=None, unique_id=None):
         state = dict(DEFAULT_STATE)
         try:
             data = json.loads(SaveImageState) if SaveImageState else {}
@@ -336,14 +362,11 @@ class PixaromaSaveImage:
 
         # ---- resolve the pattern (batch-level tokens) ----
         pattern = str(state.get("pattern") or DEFAULT_STATE["pattern"])
-        input_name = ""
-        if name is not None:
-            input_name = name if isinstance(name, str) else str(name)
-            input_name = _MEDIA_EXT_RE.sub("", input_name.strip())
-            # separators would create surprise subfolders; folders belong to
-            # the PATTERN (type / there), not to a wired name
-            input_name = input_name.replace("\\", "_").replace("/", "_")
-        resolved = pattern.replace("%input%", input_name)
+        wired = {
+            str(i): _clean_wired_name(v) if v is not None else ""
+            for i, v in enumerate((name_1, name_2, name_3), start=1)
+        }
+        resolved = _WIRED_TOKEN_RE.sub(lambda m: wired[m.group(1)], pattern)
         resolved = _expand_date_tokens(resolved)
         resolved = _expand_native_tokens(resolved)
         resolved = resolved.replace("%width%", str(w)).replace("%height%", str(h))

@@ -42,7 +42,9 @@ const PREVIEW_MIN = 160; // the viewer's minimum height inside the floor
 const THUMB_SHOW_MAX = 16;
 
 const CHIPS = [
-  { label: "+ Input name", tok: "%input%", title: "Insert the wired name input (e.g. the filename from Load Image Pixaroma)" },
+  { label: "+ Input name 1", tok: "%input1%", title: "Insert the name_1 input (e.g. the filename from Load Image Pixaroma). Type / after it to make it a folder" },
+  { label: "+ Input name 2", tok: "%input2%", title: "Insert the name_2 input (a second wired text, e.g. a label from another node). Type / after it to make it a folder" },
+  { label: "+ Input name 3", tok: "%input3%", title: "Insert the name_3 input (a third wired text). Type / after it to make it a folder" },
   { label: "+ Date", dyn: "date", title: "Insert the date of the save (order comes from the right-click settings). Codes: yyyy year, MM month (capital M), dd day" },
   { label: "+ Time", tok: "%date:hh-mm-ss%", title: "Insert the time of the save. Codes: hh hours, mm minutes (lowercase m), ss seconds" },
   { label: "+ Counter", tok: "%counter%", title: "Insert the auto-increasing number (files never overwrite)" },
@@ -519,33 +521,87 @@ function openImageMenu(node, x, y) {
   }, 0);
 }
 
-// ── live "Will save as" preview ───────────────────────────────────────────────
-function resolveWiredName(node) {
+// ── legacy `name` input → name_1 ─────────────────────────────────────────────
+// A workflow saved before the rename carries an input slot called `name`. No
+// node definition declares it any more, but the frontend keeps a serialized
+// slot regardless, so it lands on the node UNDER name_1..name_3 as a dead slot
+// that no longer reaches Python. Move its wire to name_1 and take it away.
+//
+// This DOES write to the graph on the load path, which Vue Compat #18 asks us
+// not to do - and that is the right trade here. The rule exists so an untouched
+// workflow does not open flagged "modified" for cosmetic reasons; this workflow
+// genuinely references an input that no longer exists, so the repair is what
+// the file needs. Save once and the ghost is gone for good.
+function migrateLegacyNameSlot(node) {
   try {
-    const inp = node.inputs && node.inputs.find((i) => i && i.name === "name");
+    const inputs = node.inputs;
+    if (!Array.isArray(inputs)) return;
+    const idx = inputs.findIndex((i) => i && i.name === "name");
+    if (idx < 0) return;
+    const legacy = inputs[idx];
+    const target = inputs.find((i) => i && i.name === "name_1");
+    let link = null;
+    if (legacy.link != null) {
+      if (!target || target.link != null) {
+        // Moving the wire would silently drop whatever name_1 already holds.
+        // Leave the slot alone: the graphToPrompt fallback still feeds Python
+        // from it, so the workflow keeps working, just with the extra slot.
+        console.warn(
+          "[PixaromaSaveImage] kept the legacy `name` input: name_1 is already wired"
+        );
+        return;
+      }
+      const graph = node.graph || app.graph;
+      link = graph.links?.[legacy.link];
+      if (!link && typeof graph.links?.get === "function") link = graph.links.get(legacy.link);
+      if (!link) return;
+      target.link = legacy.link;
+      legacy.link = null; // detach FIRST, or removeInput disconnects the wire
+    }
+    if (node.removeInput) node.removeInput(idx);
+    else inputs.splice(idx, 1);
+    // Read the slot index back AFTER the removal - the link record points at a
+    // slot NUMBER, and which number that is depends on what removeInput did to
+    // the array. Asking the array is right whatever this frontend version does.
+    if (link && target) link.target_slot = node.inputs.indexOf(target);
+    node.setDirtyCanvas?.(true, true);
+  } catch (e) {
+    console.warn("[PixaromaSaveImage] legacy `name` input migration failed", e);
+  }
+}
+
+// ── live "Will save as" preview ───────────────────────────────────────────────
+// What %input1%..%input3% show in the preview line. `slot` is 1, 2 or 3; slot 1
+// also answers to the legacy input name `name`, so a workflow saved when there
+// was only one name input still previews its wired value.
+function resolveWiredName(node, slot) {
+  const names = slot === 1 ? ["name_1", "name"] : ["name_" + slot];
+  const label = "name_" + slot; // stand-in when the value is a run-time one
+  try {
+    const inp = node.inputs && node.inputs.find((i) => i && names.includes(i.name));
     if (!inp || inp.link == null) return "";
     const graph = node.graph || app.graph;
     let link = graph.links?.[inp.link];
     if (!link && typeof graph.links?.get === "function") link = graph.links.get(inp.link);
-    if (!link) return "name";
+    if (!link) return label;
     const origin = graph.getNodeById ? graph.getNodeById(link.origin_id) : null;
-    if (!origin) return "name";
+    if (!origin) return label;
     if (origin.comfyClass === "PixaromaLoadImage") {
       const w = origin.widgets?.find((x) => x && x.name === "image");
       let v = typeof w?.value === "string" ? w.value : "";
       v = v.replace(/\s*\[(input|output|temp)\]\s*$/i, "");
       v = v.split("/").pop().split("\\").pop();
-      return cleanInputName(v) || "name";
+      return cleanInputName(v) || label;
     }
     // a plain text-ish widget on the origin (Text Pixaroma etc.) — best effort
     const tw = origin.widgets?.find(
       (x) => x && typeof x.value === "string" && x.value &&
         (x.name === "text" || x.name === "value" || x.name === "string")
     );
-    if (tw) return cleanInputName(String(tw.value).slice(0, 60)) || "name";
-    return "name"; // wired, value only known at run time
+    if (tw) return cleanInputName(String(tw.value).slice(0, 60)) || label;
+    return label; // wired, value only known at run time
   } catch {
-    return "name";
+    return label;
   }
 }
 
@@ -588,10 +644,12 @@ function updatePreview(node) {
   if (!ui) return;
   const st = readState(node);
   let s = String(st.pattern || DEFAULT_STATE.pattern);
-  // function replacement so a wired name containing "$" patterns ($&, $$)
-  // is inserted literally (JS string replacements interpret those)
-  const wired = resolveWiredName(node);
-  s = s.replace(/%input%/g, () => wired);
+  // ONE pass, and a function replacement: a wired name containing "$" patterns
+  // ($&, $$) is inserted literally (JS string replacements interpret those),
+  // and a value containing the other token is not expanded in turn.
+  const wired = {};
+  for (const n of [1, 2, 3]) wired[n] = resolveWiredName(node, n);
+  s = s.replace(/%input([123])%/g, (_m, n) => wired[n]);
   s = resolveDateTokens(s);
   s = expandNativeTokens(s); // %year% %month% %day% %hour% %minute% %second%
   s = applyFilenameTokenRefs(s); // %Seed Pixaroma.seed% and friends
@@ -1089,6 +1147,17 @@ function injectState(result) {
     const node = matchNode(siNodes, id);
     if (!node) continue;
     if (!entry.inputs) entry.inputs = {};
+    // FALLBACK for the single old `name` input. migrateLegacyNameSlot normally
+    // moves that wire to name_1 when the workflow loads, so this rarely fires -
+    // it covers a node that never ran onConfigure (a subgraph that was never
+    // opened, a frontend that rebuilt the slots its own way). Cheap insurance
+    // against silently saving under the wrong name. A prompt built outside the
+    // frontend (an API script posting straight to /prompt) never passes through
+    // here at all and must use the new names.
+    if (entry.inputs.name !== undefined) {
+      if (entry.inputs.name_1 === undefined) entry.inputs.name_1 = entry.inputs.name;
+      delete entry.inputs.name;
+    }
     const st = readState(node);
     // resolve %NodeName.widget% refs NOW (frontend-only tokens; the Seed
     // mirror widget already holds this run's value at this point)
@@ -1195,6 +1264,7 @@ app.registerExtension({
         saved = [saved[0], DEFAULT_H];
       }
       queueMicrotask(() => {
+        migrateLegacyNameSlot(this); // before updatePreview: it moves the wire
         syncFace(this);
         restoreLastRun(this);
         updatePreview(this);
@@ -1204,7 +1274,7 @@ app.registerExtension({
       return r;
     };
 
-    // Rewiring the `name` input changes what %input% resolves to — refresh
+    // Rewiring a name input changes what its %inputN% token resolves to — refresh
     // the preview line (runtime-only, no serialized writes; Compat #19 safe).
     const origConn = nodeType.prototype.onConnectionsChange;
     nodeType.prototype.onConnectionsChange = function () {
